@@ -1,19 +1,8 @@
+const { env, assertSupabaseEnv } = require('./src/config/env');
+const app = require('./src/app');
 
-const express = require("express");
+assertSupabaseEnv();
 
-const app = express();
-
-const PORT = 3000;
-
-// Middleware per leggere dati JSON
-app.use(express.json());
-
-// Prima rotta di prova
-app.get("/", (req, res) => {
-    res.send("Benvenuto nel backend di ValmoraMyTask!");
-});
-
-// Avvio del server
-app.listen(PORT, () => {
-    console.log(`Server avviato sulla porta ${PORT}`);
+app.listen(env.PORT, () => {
+  console.log(`valmoraMyTask backend listening on port ${env.PORT} (${env.NODE_ENV})`);
 });
