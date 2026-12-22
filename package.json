@@ -1,0 +1,11 @@
+{
+  "name": "valmoramytask",
+  "version": "1.0.0",
+  "private": true,
+  "description": "ValmoraMyTask - backend API e frontend web",
+  "scripts": {
+    "dev": "node scripts/dev.js",
+    "test": "npm --prefix backend test && npm --prefix frontend test",
+    "build": "npm --prefix frontend run build"
+  }
+}
