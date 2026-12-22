@@ -635,6 +635,7 @@ async function deleteTask(supabase, taskId) {
 /**
  * Collega una categoria al task e restituisce il task aggiornato e arricchito.
  * Il trigger DB `trg_task_categories_scope` verifica che la categoria sia globale o dello stesso scope del task.
+ * Eseguito con `SECURITY DEFINER` (migration `fix_scope_triggers_security_definer`) perché `FOR SHARE` sotto RLS richiede anche permesso di UPDATE.
  */
 async function addTaskCategory(supabase, taskId, categoryId) {
   const id = parsePositiveIntId(taskId, 'taskId');
@@ -676,6 +677,7 @@ async function removeTaskCategory(supabase, taskId, categoryId) {
 /**
  * Assegna un utente al task registrando `assigned_by` lato server e arricchisce la risposta con il profilo.
  * Il trigger DB `trg_task_assignees_scope` controlla che l'utente appartenga al team (o sia il proprietario per task personali).
+ * Eseguito con `SECURITY DEFINER` (migration `fix_scope_triggers_security_definer`) così anche i membri non-admin possono assegnare task.
  */
 async function addTaskAssignee(supabase, taskId, assignedByUserId, assigneeUserId) {
   const id = parsePositiveIntId(taskId, 'taskId');
