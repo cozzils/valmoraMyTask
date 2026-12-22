@@ -1,5 +1,7 @@
 'use strict';
 
+// Test unitari dei validatori condivisi: verificano casi validi, casi limite
+// e coerenza con i vincoli CHECK del database (UUID, date, timestamp, colori, telefoni).
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const { AppError } = require('../src/middleware/errorHandler');
@@ -17,6 +19,7 @@ const {
   isPlainObject,
 } = require('../src/utils/validators');
 
+// Helper: verifica che la funzione lanci un AppError 400 VALIDATION_ERROR sul campo atteso.
 function assertValidationError(fn, expectedField) {
   assert.throws(fn, (err) => {
     assert.ok(err instanceof AppError, 'Expected AppError instance');
@@ -30,6 +33,7 @@ function assertValidationError(fn, expectedField) {
 }
 
 describe('validators', () => {
+  // Controllo che il valore sia un oggetto JSON semplice (non array, null o istanze di classi).
   describe('isPlainObject', () => {
     it('accepts plain objects and null-prototype objects', () => {
       assert.equal(isPlainObject({}), true);
@@ -49,6 +53,7 @@ describe('validators', () => {
     });
   });
 
+  // ID interi positivi sicuri (usati per teams, categories, tasks, time_logs).
   describe('parsePositiveIntId', () => {
     it('parses valid positive integers and numeric strings', () => {
       assert.equal(parsePositiveIntId(1, 'teamId'), 1);
@@ -67,6 +72,7 @@ describe('validators', () => {
     });
   });
 
+  // UUID normalizzati in minuscolo (usati per user_id e owner_id).
   describe('requireUuid', () => {
     it('accepts valid UUIDs (case-insensitive, trimmed) and returns lowercase', () => {
       const upper = '  550E8400-E29B-41D4-A716-446655440000  ';
@@ -80,6 +86,7 @@ describe('validators', () => {
     });
   });
 
+  // Stringhe obbligatorie ripulite dagli spazi con lunghezza massima opzionale.
   describe('requireNonEmptyTrimmed', () => {
     it('trims valid strings and enforces optional maxLength', () => {
       assert.equal(requireNonEmptyTrimmed('  Alpha  ', 'name'), 'Alpha');
@@ -95,6 +102,7 @@ describe('validators', () => {
     });
   });
 
+  // Stringhe opzionali: undefined resta tale, stringa vuota/spazi diventa null.
   describe('optionalTrimmed', () => {
     it('preserves undefined, maps null/empty/whitespace to null, trims values', () => {
       assert.equal(optionalTrimmed(undefined, 'desc'), undefined);
@@ -111,6 +119,7 @@ describe('validators', () => {
     });
   });
 
+  // Date ISO YYYY-MM-DD validate anche sul calendario reale (es. anni bisestili).
   describe('optionalIsoDate', () => {
     it('accepts undefined, null, blank, and valid calendar dates including leap day', () => {
       assert.equal(optionalIsoDate(undefined, 'due_date'), undefined);
@@ -127,6 +136,7 @@ describe('validators', () => {
     });
   });
 
+  // Timestamp ISO 8601 completi con fuso orario (Z oppure offset ±HH:MM).
   describe('optionalIsoTimestamp', () => {
     it('accepts undefined, null, blank, and valid ISO 8601 timestamps with Z or offset', () => {
       assert.equal(optionalIsoTimestamp(undefined, 'started_at'), undefined);
@@ -153,6 +163,7 @@ describe('validators', () => {
     });
   });
 
+  // Colori esadecimali #RRGGBB per le categorie (vincolo CHECK su categories.color).
   describe('optionalHexColor', () => {
     it('accepts undefined, null, blank, and #RRGGBB hex colors', () => {
       assert.equal(optionalHexColor(undefined, 'color'), undefined);
@@ -169,6 +180,7 @@ describe('validators', () => {
     });
   });
 
+  // Numeri di telefono: 5-30 caratteri ammessi e tra 5 e 15 cifre effettive.
   describe('optionalPhone', () => {
     it('accepts undefined, null, blank, and valid phone numbers (5-30 chars, 5-15 digits)', () => {
       assert.equal(optionalPhone(undefined, 'phone'), undefined);
@@ -185,7 +197,7 @@ describe('validators', () => {
         '1234567890123456',
         '+39 abc 12345',
         '12345/67890',
-        '+'.repeat(20) + '12345678901', // 31 chars
+        '+'.repeat(20) + '12345678901', // 31 caratteri (oltre il limite)
         '12-3',
         12345678,
       ]) {
@@ -194,6 +206,7 @@ describe('validators', () => {
     });
   });
 
+  // Controllo valori ammessi per ruoli, stati, priorità e scope.
   describe('requireEnum', () => {
     it('returns the value when present in allowedValues', () => {
       assert.equal(requireEnum('in_progress', ['todo', 'in_progress', 'done'], 'status'), 'in_progress');
@@ -205,6 +218,7 @@ describe('validators', () => {
     });
   });
 
+  // Filtra solo le chiavi consentite con valore definito (previene mass assignment).
   describe('pickDefined', () => {
     it('picks only allowed keys whose values are not undefined (keeps null)', () => {
       const picked = pickDefined(

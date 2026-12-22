@@ -1,3 +1,15 @@
+/**
+ * Servizio per la gestione dei profili utente (`public.profiles`).
+ *
+ * Tutte le funzioni ricevono come primo argomento il client Supabase associato
+ * all'utente autenticato (`req.supabase`), così Postgres applica sempre le policy
+ * di Row Level Security (RLS):
+ * - SELECT: profilo proprio oppure profili dei compagni di team (`shares_team_with`).
+ * - INSERT: solo il proprio profilo con `app_role = 'member'`.
+ * - UPDATE: solo il proprio profilo; il trigger DB `trg_profiles_protect_app_role`
+ *   impedisce la modifica di `app_role` da parte degli utenti autenticati.
+ */
+
 const { AppError, handleSupabaseError } = require('../middleware/errorHandler');
 const {
   requireUuid,
@@ -7,9 +19,15 @@ const {
   isPlainObject,
 } = require('../utils/validators');
 
+// Elenco esplicito delle colonne di public.profiles (evita SELECT * non necessarie).
 const PROFILE_COLUMNS = 'user_id, full_name, email, phone, app_role, created_at, updated_at';
+// Limite coerente con il tipo SQL VARCHAR(120) della colonna full_name.
 const FULL_NAME_MAX_LENGTH = 120;
 
+/**
+ * Normalizza e valida `full_name` in base ai vincoli della tabella `public.profiles`:
+ * opzionale (null consentito), trimmed, almeno un carattere non spazio e max 120 caratteri.
+ */
 function normalizeFullName(value, fieldName = 'full_name') {
   if (value === null) {
     return null;
@@ -35,6 +53,11 @@ function normalizeFullName(value, fieldName = 'full_name') {
   return trimmed;
 }
 
+/**
+ * Recupera un singolo profilo tramite UUID.
+ * Usa `maybeSingle()` perché un profilo inesistente o nascosto dalla RLS
+ * restituisce `data: null` senza errore: in quel caso rispondiamo con 404.
+ */
 async function getProfileById(supabase, userId) {
   const validUserId = requireUuid(userId, 'user_id');
 
@@ -55,6 +78,11 @@ async function getProfileById(supabase, userId) {
   return data;
 }
 
+/**
+ * Elenca tutti i profili visibili al chiamante secondo la RLS
+ * (il proprio profilo più quelli dei colleghi con cui condivide un team),
+ * ordinati alfabeticamente per nome con i valori nulli in fondo.
+ */
 async function listVisibleProfiles(supabase) {
   const { data, error } = await supabase
     .from('profiles')
@@ -68,6 +96,14 @@ async function listVisibleProfiles(supabase) {
   return data || [];
 }
 
+/**
+ * Aggiorna esclusivamente i campi modificabili del profilo corrente (`full_name`, `phone`).
+ * Regole di sicurezza:
+ * - Rifiuta esplicitamente ogni tentativo di modificare `app_role` (403 FORBIDDEN),
+ *   in aggiunta alla protezione offerta dal trigger DB `trg_profiles_protect_app_role`.
+ * - Ignora `user_id` ed `email` tramite whitelist (`pickDefined`).
+ * - Rifiuta patch vuote (400 VALIDATION_ERROR) e restituisce 404 se la RLS non aggiorna righe.
+ */
 async function updateMyProfile(supabase, userId, payload) {
   const validUserId = requireUuid(userId, 'user_id');
 
@@ -75,10 +111,12 @@ async function updateMyProfile(supabase, userId, payload) {
     throw new AppError(400, 'VALIDATION_ERROR', 'Request body must be a JSON object');
   }
 
+  // Difesa in profondità: blocca prima ancora di interrogare il DB eventuali modifiche al ruolo.
   if (Object.prototype.hasOwnProperty.call(payload, 'app_role')) {
     throw new AppError(403, 'FORBIDDEN', 'app_role cannot be modified');
   }
 
+  // Whitelist esplicita: impedisce mass assignment di user_id, email o altri campi protetti.
   const allowed = pickDefined(payload, ['full_name', 'phone']);
   const updates = {};
 
@@ -109,6 +147,7 @@ async function updateMyProfile(supabase, userId, payload) {
     handleSupabaseError(error, 'Failed to update profile');
   }
 
+  // Se nessuna riga viene restituita (assente o bloccata dalla RLS), segnaliamo 404.
   if (!data) {
     throw new AppError(404, 'NOT_FOUND', 'Profile not found');
   }
@@ -116,6 +155,12 @@ async function updateMyProfile(supabase, userId, payload) {
   return data;
 }
 
+/**
+ * Fallback idempotente per assicurare che il profilo del chiamante esista in `public.profiles`
+ * nel caso il trigger `on_auth_user_created` non sia stato eseguito.
+ * Imposta sempre `app_role: 'member'` (richiesto dalla policy RLS di INSERT) e usa
+ * `ignoreDuplicates: true` per non sovrascrivere profili esistenti né attivare il trigger di protezione ruolo.
+ */
 async function ensureMyProfile(supabase, params = {}) {
   if (!isPlainObject(params)) {
     throw new AppError(400, 'VALIDATION_ERROR', 'Profile parameters must be an object');

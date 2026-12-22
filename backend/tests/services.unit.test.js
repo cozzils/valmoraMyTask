@@ -1,5 +1,8 @@
 'use strict';
 
+// Test unitari di sicurezza e logica dei service (con client Supabase simulato in memoria):
+// verifica prevenzione mass assignment, gestione 0 righe RLS (403/404), scope immutabile,
+// escaping della ricerca PostgREST/ILIKE e vincoli di stato dei time log.
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const { AppError } = require('../src/middleware/errorHandler');
@@ -12,6 +15,7 @@ const timeLogsService = require('../src/services/timeLogsService');
 const USER_ID = '11111111-1111-4111-8111-111111111111';
 const OTHER_USER_ID = '22222222-2222-4222-8222-222222222222';
 
+// Crea un finto client Supabase con fluent API per registrare le query invocate dai service.
 function createQuerySpy(responsesByTable) {
   const calls = [];
   return {
@@ -94,7 +98,7 @@ describe('service security and edge cases', () => {
     const notFoundClient = createQuerySpy({
       teams: () => ({ data: [], error: null }),
     });
-    // Override maybeSingle empty result
+    // Verifica il caso 404 (team inesistente/invisibile sotto RLS).
     const nf = createQuerySpy({
       teams: (ops) => (ops.some(([m]) => m === 'delete') ? { data: [], error: null } : { data: null, error: null }),
     });
@@ -117,6 +121,7 @@ describe('service security and edge cases', () => {
     );
   });
 
+  // Verifica il doppio escaping: prima per LIKE (%, _, \) poi per le stringhe quotate di PostgREST.
   it('tasksService.listTasks escapes LIKE wildcards and PostgREST syntax in search', async () => {
     const supabase = createQuerySpy({ tasks: { data: [], error: null } });
     await tasksService.listTasks(supabase, USER_ID, {
@@ -164,6 +169,7 @@ describe('service security and edge cases', () => {
     assert.equal(teamTask.created_by, USER_ID);
   });
 
+  // Il vincolo unico parziale uq_time_logs_one_running_per_user restituisce 23505 -> 409 TIMER_ALREADY_RUNNING.
   it('timeLogsService.startTimer maps 23505 to 409 TIMER_ALREADY_RUNNING', async () => {
     const supabase = createQuerySpy({
       time_logs: { data: null, error: { code: '23505', message: 'duplicate key' } },

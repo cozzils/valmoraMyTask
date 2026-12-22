@@ -1,5 +1,12 @@
+/**
+ * Utility di validazione degli input lato backend.
+ * Rispecchiano i vincoli CHECK del database PostgreSQL (es. colori esadecimali, telefono,
+ * date/timestamp ISO, stringhe non vuote) e lanciano `AppError(400, 'VALIDATION_ERROR', ...)`
+ * quando i dati ricevuti non sono validi.
+ */
 const { AppError } = require('../middleware/errorHandler');
 
+// Espressioni regolari condivise tra i validatori e allineate allo schema del database.
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const POSITIVE_INT_REGEX = /^\d+$/;
 const ISO_DATE_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -8,11 +15,13 @@ const ISO_TIMESTAMP_REGEX =
 const HEX_COLOR_REGEX = /^#[0-9A-Fa-f]{6}$/;
 const PHONE_FORMAT_REGEX = /^[+0-9() .-]{5,30}$/;
 
+// Crea un errore di validazione 400 includendo opzionalmente il nome del campo nei dettagli.
 function validationError(message, field) {
   const details = field ? { field } : undefined;
   return new AppError(400, 'VALIDATION_ERROR', message, details);
 }
 
+// Verifica che il valore sia un oggetto semplice (esclude null, array e istanze di classi).
 function isPlainObject(value) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
     return false;
@@ -21,6 +30,7 @@ function isPlainObject(value) {
   return proto === Object.prototype || proto === null;
 }
 
+// Controlla che anno/mese/giorno formino una data reale del calendario (es. rifiuta 2026-02-30).
 function isValidCalendarDate(year, month, day) {
   if (month < 1 || month > 12 || day < 1 || day > 31) {
     return false;
@@ -33,6 +43,7 @@ function isValidCalendarDate(year, month, day) {
   );
 }
 
+// Converte e valida un ID intero positivo (> 0), accettando numeri sicuri o stringhe numeriche.
 function parsePositiveIntId(value, fieldName = 'id') {
   if (typeof value === 'number') {
     if (Number.isSafeInteger(value) && value > 0) {
@@ -54,6 +65,7 @@ function parsePositiveIntId(value, fieldName = 'id') {
   throw validationError(`${fieldName} must be a positive integer`, fieldName);
 }
 
+// Valida un UUID e lo restituisce in minuscolo (formato canonico usato da PostgreSQL).
 function requireUuid(value, fieldName = 'id') {
   if (typeof value !== 'string') {
     throw validationError(`${fieldName} must be a valid UUID`, fieldName);
@@ -65,6 +77,7 @@ function requireUuid(value, fieldName = 'id') {
   return trimmed.toLowerCase();
 }
 
+// Richiede una stringa non vuota dopo trim(), con lunghezza massima opzionale.
 function requireNonEmptyTrimmed(value, fieldName = 'field', maxLength) {
   if (typeof value !== 'string') {
     throw validationError(`${fieldName} must be a non-empty string`, fieldName);
@@ -79,6 +92,7 @@ function requireNonEmptyTrimmed(value, fieldName = 'field', maxLength) {
   return trimmed;
 }
 
+// Stringa opzionale: preserva `undefined`, converte `null` o solo spazi in `null` (utile per campi DB nullable).
 function optionalTrimmed(value, fieldName = 'field', maxLength) {
   if (value === undefined) {
     return undefined;
@@ -99,6 +113,7 @@ function optionalTrimmed(value, fieldName = 'field', maxLength) {
   return trimmed;
 }
 
+// Valida una data opzionale in formato ISO YYYY-MM-DD verificandone la validità di calendario.
 function optionalIsoDate(value, fieldName = 'date') {
   if (value === undefined) {
     return undefined;
@@ -126,6 +141,7 @@ function optionalIsoDate(value, fieldName = 'date') {
   return trimmed;
 }
 
+// Valida un timestamp ISO 8601 opzionale con fuso orario (Z o ±HH:MM) e data di calendario reale.
 function optionalIsoTimestamp(value, fieldName = 'timestamp') {
   if (value === undefined) {
     return undefined;
@@ -153,6 +169,7 @@ function optionalIsoTimestamp(value, fieldName = 'timestamp') {
   return trimmed;
 }
 
+// Valida un colore esadecimale opzionale `#RRGGBB` (allineato al CHECK della tabella categories).
 function optionalHexColor(value, fieldName = 'color') {
   if (value === undefined) {
     return undefined;
@@ -173,6 +190,7 @@ function optionalHexColor(value, fieldName = 'color') {
   return trimmed;
 }
 
+// Valida un numero di telefono opzionale (formato 5-30 caratteri e 5-15 cifre, come nel CHECK di profiles).
 function optionalPhone(value, fieldName = 'phone') {
   if (value === undefined) {
     return undefined;
@@ -200,6 +218,7 @@ function optionalPhone(value, fieldName = 'phone') {
   return trimmed;
 }
 
+// Verifica che il valore appartenga alla lista di valori ammessi (enum).
 function requireEnum(value, allowedValues, fieldName = 'field') {
   if (!Array.isArray(allowedValues) || !allowedValues.includes(value)) {
     throw validationError(
@@ -210,6 +229,7 @@ function requireEnum(value, allowedValues, fieldName = 'field') {
   return value;
 }
 
+// Estrae solo le chiavi consentite il cui valore non è `undefined` (mantiene `null`), utile contro mass assignment.
 function pickDefined(obj, allowedKeys) {
   if (!isPlainObject(obj)) {
     return {};

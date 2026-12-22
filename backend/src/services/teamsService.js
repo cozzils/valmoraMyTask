@@ -1,5 +1,13 @@
 'use strict';
 
+/**
+ * Service per la gestione dei team e dei relativi membri.
+ *
+ * Tutte le query ricevono il client Supabase autenticato dell'utente (`req.supabase`),
+ * in modo che le policy RLS (Row Level Security) di Postgres vengano applicate
+ * automaticamente a ogni operazione.
+ */
+
 const { AppError, handleSupabaseError } = require('../middleware/errorHandler');
 const {
   parsePositiveIntId,
@@ -11,17 +19,28 @@ const {
   isPlainObject,
 } = require('../utils/validators');
 
+// Ruoli consentiti nella tabella public.team_members (coerenti con il vincolo CHECK del DB)
 const TEAM_ROLES = ['owner', 'admin', 'member'];
+// Colonne esplicite selezionate dalle tabelle per evitare over-fetching
 const TEAM_SELECT = 'id, name, description, created_by, created_at, updated_at';
 const MEMBER_SELECT = 'team_id, user_id, role, joined_at';
 const PROFILE_SELECT = 'user_id, full_name, email, phone';
 
+/**
+ * Verifica che il payload in ingresso sia un oggetto JSON semplice (non array, null o primitivo).
+ */
 function assertObjectPayload(payload) {
   if (!isPlainObject(payload)) {
     throw new AppError(400, 'VALIDATION_ERROR', 'Request body must be a JSON object');
   }
 }
 
+// --- Operazioni CRUD sui team ---
+
+/**
+ * Restituisce tutti i team visibili all'utente autenticato tramite RLS
+ * (membri del team oppure creatore), ordinati dal più recente al meno recente.
+ */
 async function listTeams(supabase) {
   const { data, error } = await supabase
     .from('teams')
@@ -35,6 +54,10 @@ async function listTeams(supabase) {
   return data || [];
 }
 
+/**
+ * Recupera un singolo team per ID.
+ * Se il team non esiste o l'utente non ha visibilità per via della RLS, lancia 404.
+ */
 async function getTeamById(supabase, teamId) {
   const id = parsePositiveIntId(teamId, 'teamId');
 
@@ -55,6 +78,12 @@ async function getTeamById(supabase, teamId) {
   return data;
 }
 
+/**
+ * Crea un nuovo team impostando `created_by` lato server con l'ID dell'utente autenticato.
+ * Non ci si fida mai di un eventuale `created_by` inviato dal client.
+ * Un trigger DB (`trg_teams_add_creator_owner`) aggiunge automaticamente il creatore
+ * in `team_members` con ruolo 'owner' subito dopo l'inserimento.
+ */
 async function createTeam(supabase, userId, payload) {
   assertObjectPayload(payload);
 
@@ -65,7 +94,7 @@ async function createTeam(supabase, userId, payload) {
       ? null
       : optionalTrimmed(payload.description, 'description');
 
-  // Never trust client-supplied created_by; DB trigger adds creator as 'owner'.
+  // Non accettare mai created_by dal client; il trigger DB aggiunge il creatore come 'owner'.
   const { data, error } = await supabase
     .from('teams')
     .insert({
@@ -83,10 +112,15 @@ async function createTeam(supabase, userId, payload) {
   return data;
 }
 
+/**
+ * Aggiorna nome e/o descrizione di un team esistente (campi consentiti tramite allowlist).
+ * Rifiuta patch vuote con errore 400. Richiede permesso admin tramite RLS (`is_team_admin`).
+ */
 async function updateTeam(supabase, teamId, payload) {
   const id = parsePositiveIntId(teamId, 'teamId');
   assertObjectPayload(payload);
 
+  // Consente solo l'aggiornamento di name e description (evita mass assignment)
   const allowed = pickDefined(payload, ['name', 'description']);
   if (Object.keys(allowed).length === 0) {
     throw new AppError(
@@ -116,7 +150,8 @@ async function updateTeam(supabase, teamId, payload) {
   }
 
   if (!data || data.length === 0) {
-    // Distinguish missing/invisible team (404) from visible team blocked by RLS (403).
+    // La RLS restituisce silenziosamente 0 righe se il chiamante non è admin:
+    // verifica se il team è comunque visibile per distinguere 403 da 404.
     const { data: existing, error: checkError } = await supabase
       .from('teams')
       .select('id')
@@ -137,6 +172,9 @@ async function updateTeam(supabase, teamId, payload) {
   return data[0];
 }
 
+/**
+ * Elimina un team. La policy RLS `teams_delete` consente l'operazione solo al proprietario (`is_team_owner`).
+ */
 async function deleteTeam(supabase, teamId) {
   const id = parsePositiveIntId(teamId, 'teamId');
 
@@ -151,7 +189,7 @@ async function deleteTeam(supabase, teamId) {
   }
 
   if (!data || data.length === 0) {
-    // Distinguish missing/invisible team (404) from visible team blocked by owner RLS (403).
+    // Distingue tra team inesistente/non visibile (404) e team visibile bloccato dalla RLS owner (403).
     const { data: existing, error: checkError } = await supabase
       .from('teams')
       .select('id')
@@ -170,10 +208,16 @@ async function deleteTeam(supabase, teamId) {
   }
 }
 
+// --- Gestione dei membri del team ---
+
+/**
+ * Elenca i membri di un team ordinati per data di ingresso (`joined_at` crescente),
+ * arricchendo ogni riga con i dati del profilo (`full_name`, `email`, `phone`).
+ */
 async function listMembers(supabase, teamId) {
   const id = parsePositiveIntId(teamId, 'teamId');
 
-  // Verify team exists and caller has read access.
+  // Verifica che il team esista e che il chiamante abbia accesso in lettura.
   await getTeamById(supabase, id);
 
   const { data: members, error } = await supabase
@@ -190,8 +234,9 @@ async function listMembers(supabase, teamId) {
     return [];
   }
 
-  // No direct FK from team_members.user_id to profiles.user_id (both reference auth.users),
-  // so fetch profiles in a separate query and merge in JS.
+  // Non esiste una FK diretta tra team_members.user_id e profiles.user_id (entrambe puntano ad auth.users),
+  // quindi non è possibile usare l'embedding PostgREST: si recuperano i profili con una query separata
+  // e si uniscono i dati in JavaScript.
   const userIds = [...new Set(members.map((member) => member.user_id))];
   const { data: profiles, error: profilesError } = await supabase
     .from('profiles')
@@ -218,6 +263,10 @@ async function listMembers(supabase, teamId) {
   });
 }
 
+/**
+ * Aggiunge un utente a un team con il ruolo specificato (predefinito: 'member').
+ * La policy RLS di INSERT richiede che il chiamante sia admin o owner del team (`is_team_admin`).
+ */
 async function addMember(supabase, teamId, payload) {
   const id = parsePositiveIntId(teamId, 'teamId');
   assertObjectPayload(payload);
@@ -243,6 +292,11 @@ async function addMember(supabase, teamId, payload) {
   return data;
 }
 
+/**
+ * Aggiorna il ruolo di un membro esistente del team.
+ * Richiede ruolo admin/owner tramite RLS (`is_team_admin`). Se la RLS blocca l'aggiornamento
+ * restituisce 0 righe: un controllo successivo distingue 403 (non autorizzato) da 404 (membro assente).
+ */
 async function updateMemberRole(supabase, teamId, userId, payload) {
   const id = parsePositiveIntId(teamId, 'teamId');
   const memberUserId = requireUuid(userId, 'userId');
@@ -283,6 +337,12 @@ async function updateMemberRole(supabase, teamId, userId, payload) {
   return data[0];
 }
 
+/**
+ * Rimuove un membro dal team.
+ * La policy RLS consente la rimozione agli admin/owner oppure all'utente stesso (auto-rimozione).
+ * Un trigger DB (`trg_team_members_cleanup_assignments`) elimina automaticamente le assegnazioni
+ * dell'utente rimosso sui task appartenenti a questo team.
+ */
 async function removeMember(supabase, teamId, userId) {
   const id = parsePositiveIntId(teamId, 'teamId');
   const memberUserId = requireUuid(userId, 'userId');

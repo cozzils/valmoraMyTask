@@ -1,5 +1,7 @@
 'use strict';
 
+// Test unitari della gestione errori: AppError, mappatura codici Postgres/PostgREST/Auth,
+// risposta 404, errori di parsing JSON e oscuramento dei dettagli 500 fuori da development.
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const { env } = require('../src/config/env');
@@ -10,6 +12,7 @@ const {
   errorHandler,
 } = require('../src/middleware/errorHandler');
 
+// Mock minimale di `res` di Express per ispezionare status HTTP e payload JSON.
 function createMockRes() {
   const res = {
     statusCode: 200,
@@ -28,6 +31,7 @@ function createMockRes() {
 }
 
 describe('errorHandler', () => {
+  // Verifica la struttura standard di AppError.
   describe('AppError', () => {
     it('stores status, code, message, details, and extends Error', () => {
       const err = new AppError(409, 'CONFLICT', 'Already exists', { field: 'name' });
@@ -40,6 +44,7 @@ describe('errorHandler', () => {
     });
   });
 
+  // Traduzione degli errori Supabase/Postgres/Auth in AppError con status HTTP corretto.
   describe('handleSupabaseError', () => {
     it('does nothing when error is falsy', () => {
       assert.doesNotThrow(() => handleSupabaseError(null));
@@ -128,6 +133,7 @@ describe('errorHandler', () => {
     });
   });
 
+  // Risposta 404 uniforme per rotte inesistenti.
   describe('notFoundHandler', () => {
     it('returns 404 JSON envelope with method and URL', () => {
       const res = createMockRes();
@@ -142,6 +148,7 @@ describe('errorHandler', () => {
     });
   });
 
+  // Middleware Express finale: JSON malformato, payload troppo grande, redazione 500 e headersSent.
   describe('errorHandler middleware', () => {
     it('handles invalid JSON SyntaxError as 400 INVALID_JSON', () => {
       const err = new SyntaxError('Unexpected token');

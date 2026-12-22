@@ -1,3 +1,19 @@
+/**
+ * Servizio per la gestione dei time log (`public.time_logs`).
+ *
+ * Tutte le funzioni ricevono come primo argomento `supabase` (il client `req.supabase`
+ * autenticato con il token dell'utente) in modo da far rispettare sempre le policy RLS
+ * di Postgres.
+ *
+ * Stati validi garantiti dal vincolo `chk_time_logs_state`:
+ * 1. Timer attivo (in corso): `started_at` valorizzato, `ended_at` e `duration_seconds` NULL.
+ * 2. Intervallo completato: `started_at` e `ended_at` valorizzati (`ended_at >= started_at`),
+ *    `duration_seconds` calcolato dal trigger `trg_time_logs_sync_fields`.
+ * 3. Inserimento manuale: `started_at` e `ended_at` NULL, `duration_seconds` tra 1 e 604800.
+ *
+ * L'indice parziale univoco `uq_time_logs_one_running_per_user` impedisce di avere
+ * piu' di un timer attivo contemporaneamente per lo stesso utente (errore Postgres `23505`).
+ */
 const { AppError, handleSupabaseError } = require('../middleware/errorHandler');
 const {
   parsePositiveIntId,
@@ -8,29 +24,38 @@ const {
   isPlainObject,
 } = require('../utils/validators');
 
-const MAX_DURATION_SECONDS = 604800; // 7 days
+// Costanti di dominio e paginazione (durata massima: 7 giorni = 604800 secondi)
+const MAX_DURATION_SECONDS = 604800; // 7 giorni
 const DEFAULT_LIMIT = 100;
 const MAX_LIMIT = 500;
 const SUMMARY_PAGE_SIZE = 1000;
 
+// Colonne selezionate esplicitamente per evitare di esporre campi imprevisti
 const SELECT_COLUMNS =
   'id, task_id, user_id, started_at, ended_at, duration_seconds, work_date, note, created_at, updated_at';
+// Per il timer attivo includiamo i dati essenziali del task tramite la FK `task_id -> tasks.id`
 const RUNNING_SELECT_COLUMNS = `${SELECT_COLUMNS}, tasks(id, title, status, team_id, owner_id)`;
 
+// --- Helper di validazione e normalizzazione input ---
+
+// Verifica la proprieta' diretta su un oggetto evitando collisioni con il prototype
 function hasOwn(obj, key) {
   return Object.prototype.hasOwnProperty.call(obj, key);
 }
 
+// Nei parametri query trattiamo undefined, null e stringa vuota come filtro assente
 function isEmptyQueryValue(value) {
   return value === undefined || value === null || value === '';
 }
 
+// Garantisce che il body JSON sia un oggetto semplice (esclude array, null e primitivi)
 function requirePlainObjectBody(payload, message = 'Request body must be a JSON object') {
   if (!isPlainObject(payload)) {
     throw new AppError(400, 'VALIDATION_ERROR', message);
   }
 }
 
+// Converte e valida un intero non negativo (>= 0), accettando sia number sia stringa numerica
 function parseNonNegativeInt(value, fieldName) {
   if (typeof value === 'number') {
     if (Number.isInteger(value) && value >= 0) {
@@ -45,6 +70,7 @@ function parseNonNegativeInt(value, fieldName) {
   throw new AppError(400, 'VALIDATION_ERROR', `${fieldName} must be a non-negative integer`);
 }
 
+// Valida e imposta i valori predefiniti di paginazione (limit tra 1 e 500, offset >= 0)
 function parsePagination(filters) {
   let limit = DEFAULT_LIMIT;
   if (!isEmptyQueryValue(filters.limit)) {
@@ -66,6 +92,7 @@ function parsePagination(filters) {
   return { limit, offset };
 }
 
+// Converte il filtro opzionale `running` ("true"/"false" o booleano) in booleano o null
 function parseRunningFilter(value) {
   if (isEmptyQueryValue(value)) {
     return null;
@@ -79,6 +106,7 @@ function parseRunningFilter(value) {
   throw new AppError(400, 'VALIDATION_ERROR', 'running must be "true" or "false"');
 }
 
+// Valida una durata in secondi intera rispettando il limite del DB (max 7 giorni = 604800s)
 function parseDurationSeconds(value, { allowZero = false, fieldName = 'duration_seconds' } = {}) {
   const min = allowZero ? 0 : 1;
   if (typeof value !== 'number' || !Number.isInteger(value)) {
@@ -94,6 +122,7 @@ function parseDurationSeconds(value, { allowZero = false, fieldName = 'duration_
   return value;
 }
 
+// Richiede un timestamp ISO 8601 valido e non vuoto
 function validateRequiredIsoTimestamp(value, fieldName) {
   const parsed = optionalIsoTimestamp(value, fieldName);
   if (!parsed) {
@@ -102,6 +131,7 @@ function validateRequiredIsoTimestamp(value, fieldName) {
   return parsed;
 }
 
+// Richiede una data ISO (YYYY-MM-DD) valida e non vuota
 function validateRequiredIsoDate(value, fieldName) {
   const parsed = optionalIsoDate(value, fieldName);
   if (!parsed) {
@@ -110,6 +140,7 @@ function validateRequiredIsoDate(value, fieldName) {
   return parsed;
 }
 
+// Normalizza la nota opzionale: undefined = non toccare, null/stringa vuota = imposta a NULL
 function normalizeOptionalNote(value) {
   if (value === undefined) {
     return undefined;
@@ -124,6 +155,7 @@ function normalizeOptionalNote(value) {
   return trimmed;
 }
 
+// Calcola e valida la durata tra `startedAt` ed `endedAt` (coerente con `chk_time_logs_state`)
 function computeRangeDurationSeconds(startedAt, endedAt) {
   const startMs = Date.parse(startedAt);
   const endMs = Date.parse(endedAt);
@@ -150,6 +182,7 @@ function computeRangeDurationSeconds(startedAt, endedAt) {
   return seconds;
 }
 
+// Valida i filtri condivisi tra elenco e riepilogo (task_id, user_id, intervallo from/to)
 function parseCommonFilters(filters) {
   if (filters !== undefined && filters !== null && !isPlainObject(filters)) {
     throw new AppError(400, 'VALIDATION_ERROR', 'Filters must be an object');
@@ -169,6 +202,7 @@ function parseCommonFilters(filters) {
     ? null
     : validateRequiredIsoDate(source.to, 'to');
 
+  // Confronto lessicografico valido per stringhe in formato YYYY-MM-DD
   if (from && to && from > to) {
     throw new AppError(400, 'VALIDATION_ERROR', 'from date must be less than or equal to to date');
   }
@@ -176,6 +210,7 @@ function parseCommonFilters(filters) {
   return { taskId, userId, from, to, raw: source };
 }
 
+// Applica i filtri comuni alla query Supabase in costruzione
 function applyCommonFilters(query, { taskId, userId, from, to }) {
   let next = query;
   if (taskId !== null) {
@@ -193,6 +228,8 @@ function applyCommonFilters(query, { taskId, userId, from, to }) {
   return next;
 }
 
+// Traduce l'errore di univocita' `23505` (secondo timer attivo per lo stesso utente)
+// in un errore 409 esplicito; delega tutti gli altri errori al mapper generico
 function handleTimeLogError(error, fallbackMessage) {
   if (error && error.code === '23505') {
     throw new AppError(
@@ -204,6 +241,9 @@ function handleTimeLogError(error, fallbackMessage) {
   handleSupabaseError(error, fallbackMessage);
 }
 
+// --- Funzioni esposte del servizio ---
+
+// Restituisce i time log visibili via RLS (can_access_task) con filtri e paginazione
 async function listTimeLogs(supabase, filters = {}) {
   const common = parseCommonFilters(filters);
   const running = parseRunningFilter(common.raw.running);
@@ -212,12 +252,14 @@ async function listTimeLogs(supabase, filters = {}) {
   let query = supabase.from('time_logs').select(SELECT_COLUMNS);
   query = applyCommonFilters(query, common);
 
+  // Filtro sullo stato: timer in corso oppure voci completate/manuali
   if (running === true) {
     query = query.not('started_at', 'is', null).is('ended_at', null);
   } else if (running === false) {
     query = query.or('ended_at.not.is.null,duration_seconds.not.is.null');
   }
 
+  // Ordinamento deterministico dal giorno e creazione piu' recenti
   query = query
     .order('work_date', { ascending: false })
     .order('created_at', { ascending: false })
@@ -232,6 +274,7 @@ async function listTimeLogs(supabase, filters = {}) {
   return data || [];
 }
 
+// Recupera l'eventuale timer attivo dell'utente (o null) con i dettagli base del task associato
 async function getRunningTimer(supabase, userId) {
   const validUserId = requireUuid(userId, 'user_id');
 
@@ -250,12 +293,16 @@ async function getRunningTimer(supabase, userId) {
   return data || null;
 }
 
+// Avvia un nuovo timer dal vivo per l'utente corrente.
+// `user_id` viene impostato dal server (mai dal client) e `work_date` e' omesso
+// cosi' il trigger BEFORE INSERT `trg_time_logs_sync_fields` lo calcola nel fuso 'Europe/Rome'.
 async function startTimer(supabase, userId, payload) {
   const validUserId = requireUuid(userId, 'user_id');
   requirePlainObjectBody(payload);
 
   const taskId = parsePositiveIntId(payload.task_id, 'task_id');
 
+  // Ora di fine e durata non sono ammesse all'avvio di un timer live
   if (hasOwn(payload, 'ended_at') && payload.ended_at !== undefined && payload.ended_at !== null) {
     throw new AppError(
       400,
@@ -304,13 +351,18 @@ async function startTimer(supabase, userId, payload) {
   return data;
 }
 
+// Ferma un timer attivo appartenente all'utente corrente.
+// Aggiorna `ended_at` (e opzionalmente `note`) lasciando al trigger DB il calcolo di
+// `duration_seconds` e la sincronizzazione di `work_date`.
 async function stopTimer(supabase, userId, logId, payload = {}) {
   const validUserId = requireUuid(userId, 'user_id');
   const validLogId = parsePositiveIntId(logId, 'logId');
 
+  // Un body vuoto e' frequente quando si chiama POST /:logId/stop senza parametri
   const body = payload === undefined || payload === null ? {} : payload;
   requirePlainObjectBody(body);
 
+  // Controllo esplicito di esistenza e proprieta' (coerente con la policy RLS user_id = auth.uid())
   const { data: existing, error: fetchError } = await supabase
     .from('time_logs')
     .select(SELECT_COLUMNS)
@@ -340,6 +392,7 @@ async function stopTimer(supabase, userId, logId, payload = {}) {
     updates.note = normalizeOptionalNote(body.note);
   }
 
+  // Il filtro `.is('ended_at', null)` protegge da race condition (doppio stop ravvicinato)
   const { data, error } = await supabase
     .from('time_logs')
     .update(updates)
@@ -359,6 +412,9 @@ async function stopTimer(supabase, userId, logId, payload = {}) {
   return data;
 }
 
+// Crea una voce di tempo gia' conclusa in due modalita' mutualmente esclusive:
+// - Intervallo: `started_at` + `ended_at` (durata e work_date calcolati dal trigger DB)
+// - Manuale: `duration_seconds` (1..604800) e `work_date` opzionale (default oggi a Roma)
 async function createTimeLog(supabase, userId, payload) {
   const validUserId = requireUuid(userId, 'user_id');
   requirePlainObjectBody(payload);
@@ -371,6 +427,7 @@ async function createTimeLog(supabase, userId, payload) {
   const hasDuration = payload.duration_seconds !== undefined && payload.duration_seconds !== null;
   const hasWorkDate = payload.work_date !== undefined && payload.work_date !== null;
 
+  // Rifiuta combinazioni incomplete o ambigue prima di arrivare al vincolo DB
   if (hasStarted && !hasEnded) {
     throw new AppError(
       400,
@@ -388,6 +445,7 @@ async function createTimeLog(supabase, userId, payload) {
 
   let row;
   if (hasStarted && hasEnded) {
+    // Modalita' intervallo: durata e data lavoro sono derivate automaticamente dal DB
     if (hasDuration) {
       throw new AppError(
         400,
@@ -415,6 +473,7 @@ async function createTimeLog(supabase, userId, payload) {
       note: note === undefined ? null : note,
     };
   } else if (hasDuration) {
+    // Modalita' manuale: nessun timestamp di inizio/fine, durata esplicita 1..604800s
     const durationSeconds = parseDurationSeconds(payload.duration_seconds, { allowZero: false });
     row = {
       task_id: taskId,
@@ -448,11 +507,17 @@ async function createTimeLog(supabase, userId, payload) {
   return data;
 }
 
+// Modifica un time log esistente dell'utente corrente rispettandone la tipologia:
+// - Vieta la riassegnazione di `task_id` o `user_id` e le patch vuote.
+// - Per i log a intervallo consente di modificare `note`, `started_at`, `ended_at`.
+// - Per i log manuali consente di modificare `note`, `work_date`, `duration_seconds`.
+// - Per i timer attivi consente `note`, `started_at` ed eventualmente `ended_at` per fermarlo.
 async function updateTimeLog(supabase, userId, logId, payload) {
   const validUserId = requireUuid(userId, 'user_id');
   const validLogId = parsePositiveIntId(logId, 'logId');
   requirePlainObjectBody(payload);
 
+  // Impedisce lo spostamento del time log su un altro task o un altro utente
   if (hasOwn(payload, 'task_id')) {
     throw new AppError(400, 'VALIDATION_ERROR', 'task_id cannot be modified');
   }
@@ -480,6 +545,7 @@ async function updateTimeLog(supabase, userId, logId, payload) {
     throw new AppError(404, 'NOT_FOUND', 'Time log not found');
   }
 
+  // Determina lo stato attuale della riga per validare la coerenza delle modifiche
   const isRunning = existing.started_at !== null && existing.ended_at === null;
   const isRange = existing.started_at !== null && existing.ended_at !== null;
   const isManual = existing.started_at === null && existing.ended_at === null;
@@ -490,6 +556,7 @@ async function updateTimeLog(supabase, userId, logId, payload) {
   }
 
   if (isRunning) {
+    // Timer in corso: si puo' aggiornare started_at oppure chiuderlo impostando ended_at
     if (hasOwn(payload, 'work_date') && payload.work_date !== undefined) {
       throw new AppError(
         400,
@@ -522,6 +589,7 @@ async function updateTimeLog(supabase, userId, logId, payload) {
       }
     }
   } else if (isRange) {
+    // Intervallo completato: durata e work_date restano derivate da started_at/ended_at
     if (hasOwn(payload, 'work_date') && payload.work_date !== undefined) {
       throw new AppError(
         400,
@@ -560,6 +628,7 @@ async function updateTimeLog(supabase, userId, logId, payload) {
       computeRangeDurationSeconds(nextStartedAt, nextEndedAt);
     }
   } else if (isManual) {
+    // Inserimento manuale: non ammette timestamp start/end, si modificano solo durata e data
     if (hasOwn(payload, 'started_at') && payload.started_at !== undefined && payload.started_at !== null) {
       throw new AppError(
         400,
@@ -614,6 +683,9 @@ async function updateTimeLog(supabase, userId, logId, payload) {
   return data;
 }
 
+// Elimina un time log dell'utente corrente.
+// `.select('id')` permette di distinguere un'eliminazione riuscita da 0 righe toccate
+// (record inesistente oppure bloccato dalla RLS) restituendo 404.
 async function deleteTimeLog(supabase, userId, logId) {
   const validUserId = requireUuid(userId, 'user_id');
   const validLogId = parsePositiveIntId(logId, 'logId');
@@ -633,6 +705,9 @@ async function deleteTimeLog(supabase, userId, logId) {
   }
 }
 
+// Calcola il riepilogo aggregato (`total_seconds`, `entry_count`, `by_task`, `by_date`)
+// escludendo i timer ancora in corso (`duration_seconds IS NULL`), conteggiati a parte
+// in `running_count`. Usa paginazione a blocchi per evitare il limite di 1000 righe di PostgREST.
 async function getSummary(supabase, filters = {}) {
   const common = parseCommonFilters(filters);
 
@@ -659,6 +734,7 @@ async function getSummary(supabase, filters = {}) {
 
     const rows = data || [];
     for (const row of rows) {
+      // I timer attivi non hanno ancora durata e non entrano nelle somme
       if (row.duration_seconds === null || row.duration_seconds === undefined) {
         runningCount += 1;
         continue;
@@ -694,6 +770,7 @@ async function getSummary(supabase, filters = {}) {
     offset += SUMMARY_PAGE_SIZE;
   }
 
+  // Ordina task per tempo totale decrescente e date in ordine cronologico crescente
   const byTask = Array.from(byTaskMap.values()).sort(
     (a, b) => b.total_seconds - a.total_seconds || a.task_id - b.task_id
   );

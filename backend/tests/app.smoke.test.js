@@ -1,5 +1,8 @@
 'use strict';
 
+// Smoke test end-to-end dell'app Express 5 su porta effimera:
+// verifica /health, 404, JSON non valido, CORS, protezione 401 su tutte le rotte private,
+// validazione auth, assenza chiave admin e connettività sola lettura verso Supabase.
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const app = require('../src/app');
@@ -10,6 +13,7 @@ const { AppError } = require('../src/middleware/errorHandler');
 let server;
 let baseUrl;
 
+// Avvia il server su porta casuale (0) prima della suite.
 before(async () => {
   await new Promise((resolve) => {
     server = app.listen(0, '127.0.0.1', () => {
@@ -20,6 +24,7 @@ before(async () => {
   });
 });
 
+// Chiude sempre il server a fine suite per evitare handle aperti.
 after(async () => {
   if (server) {
     await new Promise((resolve, reject) => {
@@ -69,6 +74,7 @@ describe('app smoke tests', () => {
     assert.equal(body.error.code, 'CORS_ORIGIN_DENIED');
   });
 
+  // Verifica che ogni rotta protetta rifiuti le richieste prive di token Bearer con 401.
   it('returns 401 UNAUTHORIZED on protected endpoints without Bearer token', async () => {
     const uuid = '00000000-0000-0000-0000-000000000000';
     const protectedEndpoints = [
@@ -156,6 +162,7 @@ describe('app smoke tests', () => {
     assert.equal((await refreshRes.json()).error.code, 'VALIDATION_ERROR');
   });
 
+  // Controllo di sicurezza: senza SUPABASE_SECRET_KEY il client admin non deve mai inizializzarsi.
   it('getAdminClient throws ADMIN_KEY_MISSING when SUPABASE_SECRET_KEY is blank', () => {
     assert.throws(() => getAdminClient(), (err) => {
       assert.ok(err instanceof AppError);
@@ -165,12 +172,13 @@ describe('app smoke tests', () => {
     });
   });
 
+  // Test di sola lettura (nessuna mutazione nel DB): verifica che anon non possa leggere profiles.
   it('Supabase public client connects cleanly and anon cannot read protected profiles', async () => {
     const client = createPublicClient();
     const { data, error } = await client.from('profiles').select('user_id').limit(1);
 
     if (error) {
-      // RLS / permission denial is expected for anon; fail on network/config errors.
+      // Un errore di permessi o RLS è atteso per il ruolo anon; fallisce su errori di rete/configurazione.
       assert.ok(
         ['42501', 'PGRST301', 'PGRST302'].includes(error.code) || /permission|JWT|unauthorized/i.test(error.message),
         `Unexpected Supabase error: ${error.code || ''} ${error.message}`

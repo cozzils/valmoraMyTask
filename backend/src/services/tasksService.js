@@ -1,5 +1,11 @@
 'use strict';
 
+/**
+ * Servizio per la gestione dei task e delle loro relazioni (categorie e assegnatari).
+ * Tutte le funzioni ricevono il client Supabase autenticato (`req.supabase`), così
+ * le policy Row Level Security (RLS) di Postgres vengono sempre applicate lato database.
+ */
+
 const { AppError, handleSupabaseError } = require('../middleware/errorHandler');
 const {
   parsePositiveIntId,
@@ -11,6 +17,7 @@ const {
   isPlainObject,
 } = require('../utils/validators');
 
+// Valori ammessi dai vincoli CHECK della tabella `public.tasks` e limiti di paginazione.
 const TASK_STATUSES = ['todo', 'in_progress', 'done'];
 const TASK_PRIORITIES = ['low', 'medium', 'high'];
 const TASK_SCOPES = ['personal', 'team'];
@@ -18,10 +25,13 @@ const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
 const MAX_TITLE_LENGTH = 150;
 
+// Colonne esplicite selezionate dalle tabelle per evitare di esporre campi imprevisti.
 const TASK_COLUMNS =
   'id, title, description, status, priority, due_date, completed_at, team_id, owner_id, created_by, created_at, updated_at';
 const CATEGORY_COLUMNS = 'id, name, color, team_id, owner_id';
 const PROFILE_COLUMNS = 'user_id, full_name, email, phone';
+
+// --- Funzioni di supporto per la validazione dei dati in ingresso ---
 
 function hasOwn(obj, key) {
   return Object.prototype.hasOwnProperty.call(obj, key);
@@ -31,6 +41,10 @@ function isProvided(value) {
   return value !== undefined && value !== null && value !== '';
 }
 
+/**
+ * Converte un parametro di paginazione (es. `limit` o `offset`) in intero valido.
+ * Rifiuta valori non interi o inferiori a `min`; se supera `max`, lo limita a `max`.
+ */
 function parseNonNegativeInt(value, fieldName, { defaultValue, min = 0, max = null }) {
   if (!isProvided(value)) {
     return defaultValue;
@@ -66,6 +80,7 @@ function parseNonNegativeInt(value, fieldName, { defaultValue, min = 0, max = nu
   return parsed;
 }
 
+/** Valida il titolo del task (obbligatorio, non vuoto e lungo al massimo 150 caratteri). */
 function parseTitle(value) {
   const title = requireNonEmptyTrimmed(value, 'title');
   if (title.length > MAX_TITLE_LENGTH) {
@@ -78,6 +93,7 @@ function parseTitle(value) {
   return title;
 }
 
+/** Normalizza la descrizione: `null` o stringa vuota vengono salvati come `null`. */
 function parseDescription(value) {
   if (value === null) {
     return null;
@@ -89,6 +105,7 @@ function parseDescription(value) {
   return trimmed;
 }
 
+/** Valida la data di scadenza in formato YYYY-MM-DD, consentendo `null` per rimuoverla. */
 function parseDueDate(value, fieldName = 'due_date') {
   if (value === null) {
     return null;
@@ -97,6 +114,10 @@ function parseDueDate(value, fieldName = 'due_date') {
   return parsed === undefined ? null : parsed;
 }
 
+/**
+ * Valida un array opzionale di ID (es. `category_ids` o `assignee_ids`)
+ * rimuovendo eventuali duplicati ma mantenendo l'ordine originale.
+ */
 function parseIdArray(value, fieldName, itemParser) {
   if (value === undefined || value === null) {
     return null;
@@ -116,15 +137,23 @@ function parseIdArray(value, fieldName, itemParser) {
   return result;
 }
 
+/**
+ * Costruisce il filtro PostgREST `.or()` per cercare una sottostringa (case-insensitive)
+ * in `title` e `description`, evitando sia caratteri jolly LIKE imprevisti sia injection
+ * nella sintassi del filtro PostgREST.
+ */
 function buildSearchOrFilter(search) {
-  // Escape LIKE wildcards and backslash for Postgres ILIKE,
-  // then quote and escape backslashes/quotes for PostgREST `.or()` grammar.
+  // Eseguiamo l'escape dei caratteri jolly LIKE (`%`, `_`) e del backslash per ILIKE di Postgres,
+  // poi racchiudiamo tra doppi apici con escape di `\` e `"` per la grammatica `.or()` di PostgREST.
   const likeEscaped = search.replace(/[\\%_]/g, '\\$&');
   const pattern = `%${likeEscaped}%`;
   const postgrestQuoted = `"${pattern.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
   return `title.ilike.${postgrestQuoted},description.ilike.${postgrestQuoted}`;
 }
 
+// --- Arricchimento in batch (evita query N+1 su categorie e assegnatari) ---
+
+/** Unisce i metadati di assegnazione con i dati del profilo (se visibile via RLS). */
 function formatAssignee(row, profileById) {
   const profile = profileById.get(row.user_id) || null;
   return {
@@ -137,6 +166,12 @@ function formatAssignee(row, profileById) {
   };
 }
 
+/**
+ * Arricchisce una lista di task aggiungendo gli array `categories` e `assignees`.
+ * Nota schema DB: `task_categories` ha una FK diretta verso `categories`, quindi il join
+ * PostgREST è valido. `task_assignees.user_id` invece punta ad `auth.users` e non direttamente
+ * a `public.profiles`, perciò i profili vengono caricati con una query separata in batch.
+ */
 async function enrichTasks(supabase, tasks) {
   if (!Array.isArray(tasks) || tasks.length === 0) {
     return [];
@@ -212,11 +247,13 @@ async function enrichTasks(supabase, tasks) {
   }));
 }
 
+/** Versione per singolo task dell'arricchimento con categorie e assegnatari. */
 async function enrichTask(supabase, task) {
   const [enriched] = await enrichTasks(supabase, [task]);
   return enriched;
 }
 
+/** Calcola l'intersezione tra gli ID task già filtrati e un nuovo insieme di ID. */
 async function intersectCandidateTaskIds(currentSet, nextIds) {
   const nextSet = new Set(nextIds);
   if (currentSet === null) {
@@ -231,6 +268,12 @@ async function intersectCandidateTaskIds(currentSet, nextIds) {
   return intersected;
 }
 
+// --- Operazioni CRUD e filtri sui task ---
+
+/**
+ * Elenca i task visibili all'utente (in base alle policy RLS) applicando filtri opzionali,
+ * ordinamento (`due_date ASC NULLS LAST`, `created_at DESC`) e paginazione.
+ */
 async function listTasks(supabase, userId, filters = {}) {
   const safeFilters = isPlainObject(filters) ? filters : {};
 
@@ -274,6 +317,7 @@ async function listTasks(supabase, userId, filters = {}) {
     max: null,
   });
 
+  // Impedisce combinazioni contraddittorie tra scope personale e filtro per team.
   if (scope === 'personal' && teamId !== null) {
     throw new AppError(
       400,
@@ -282,6 +326,8 @@ async function listTasks(supabase, userId, filters = {}) {
     );
   }
 
+  // Se si filtra per categoria e/o assegnatario, raccogliamo prima gli ID dei task coinvolti
+  // e li intersechiamo per mantenere pulite paginazione ed enrichment.
   let candidateTaskIds = null;
 
   if (categoryId !== null) {
@@ -365,6 +411,10 @@ async function listTasks(supabase, userId, filters = {}) {
   return enrichTasks(supabase, data || []);
 }
 
+/**
+ * Recupera un singolo task arricchito con categorie e assegnatari.
+ * Restituisce 404 sia se il task non esiste sia se non è visibile tramite RLS.
+ */
 async function getTaskById(supabase, taskId) {
   const id = parsePositiveIntId(taskId, 'taskId');
 
@@ -384,6 +434,11 @@ async function getTaskById(supabase, taskId) {
   return enrichTask(supabase, data);
 }
 
+/**
+ * Crea un nuovo task personale o di team e collega eventuali categorie e assegnatari.
+ * Vincolo DB (`chk_tasks_single_scope`): un task deve avere esattamente uno tra `team_id` e `owner_id`.
+ * `created_by` viene sempre impostato dal server e `completed_at` è gestito dal trigger `trg_tasks_sync_completed_at`.
+ */
 async function createTask(supabase, userId, payload) {
   if (!isPlainObject(payload)) {
     throw new AppError(400, 'VALIDATION_ERROR', 'Request body must be a JSON object');
@@ -456,11 +511,12 @@ async function createTask(supabase, userId, payload) {
       }
     }
   } catch (err) {
-    // Best-effort rollback so failed relation attachments do not leave an orphan task.
+    // Rollback best-effort: se fallisce il collegamento di categorie o assegnatari
+    // (es. violazione di scope), proviamo a eliminare il task appena creato per non lasciarlo orfano.
     try {
       await supabase.from('tasks').delete().eq('id', created.id);
     } catch (_rollbackError) {
-      // Preserve the original error.
+      // Manteniamo l'errore originale da restituire al chiamante.
     }
     throw err;
   }
@@ -468,6 +524,10 @@ async function createTask(supabase, userId, payload) {
   return enrichTask(supabase, created);
 }
 
+/**
+ * Determina l'`owner_id` quando un task viene spostato in scope personale (`team_id: null`).
+ * Se `userId` non viene passato direttamente dalla route, lo legge dalla sessione corrente.
+ */
 async function resolveOwnerIdForPersonalMove(supabase, userId) {
   if (userId) {
     return requireUuid(userId, 'userId');
@@ -479,6 +539,11 @@ async function resolveOwnerIdForPersonalMove(supabase, userId) {
   return data.user.id;
 }
 
+/**
+ * Aggiorna i campi ammessi di un task, incluso l'eventuale spostamento tra scope personale e team.
+ * Il trigger DB `trg_tasks_cleanup_relations_on_move` rimuove automaticamente categorie e assegnatari
+ * non più compatibili dopo uno spostamento; `trg_tasks_sync_completed_at` gestisce `completed_at`.
+ */
 async function updateTask(supabase, taskId, payload, userId) {
   const id = parsePositiveIntId(taskId, 'taskId');
 
@@ -486,6 +551,7 @@ async function updateTask(supabase, taskId, payload, userId) {
     throw new AppError(400, 'VALIDATION_ERROR', 'Request body must be a JSON object');
   }
 
+  // Non permettiamo al client di forzare `completed_at`: viene sincronizzato dal trigger DB in base a `status`.
   if (hasOwn(payload, 'completed_at')) {
     throw new AppError(
       400,
@@ -511,6 +577,7 @@ async function updateTask(supabase, taskId, payload, userId) {
   if (hasOwn(payload, 'due_date')) {
     patch.due_date = parseDueDate(payload.due_date);
   }
+  // Mantiene l'invariante personal XOR team: `team_id: null` -> personale, `team_id: int` -> di team.
   if (hasOwn(payload, 'team_id')) {
     if (payload.team_id === null) {
       patch.team_id = null;
@@ -542,6 +609,10 @@ async function updateTask(supabase, taskId, payload, userId) {
   return enrichTask(supabase, data);
 }
 
+/**
+ * Elimina un task. Usando `.select('id')` possiamo distinguere il caso in cui
+ * nessuna riga è stata eliminata (inesistente o bloccata da RLS) e restituire 404.
+ */
 async function deleteTask(supabase, taskId) {
   const id = parsePositiveIntId(taskId, 'taskId');
 
@@ -559,6 +630,12 @@ async function deleteTask(supabase, taskId) {
   }
 }
 
+// --- Gestione associazioni task <-> categorie e task <-> assegnatari ---
+
+/**
+ * Collega una categoria al task e restituisce il task aggiornato e arricchito.
+ * Il trigger DB `trg_task_categories_scope` verifica che la categoria sia globale o dello stesso scope del task.
+ */
 async function addTaskCategory(supabase, taskId, categoryId) {
   const id = parsePositiveIntId(taskId, 'taskId');
   const parsedCategoryId = parsePositiveIntId(categoryId, 'category_id');
@@ -576,6 +653,7 @@ async function addTaskCategory(supabase, taskId, categoryId) {
   return getTaskById(supabase, id);
 }
 
+/** Rimuove il collegamento tra task e categoria; restituisce 404 se il collegamento non esiste o non è accessibile. */
 async function removeTaskCategory(supabase, taskId, categoryId) {
   const id = parsePositiveIntId(taskId, 'taskId');
   const parsedCategoryId = parsePositiveIntId(categoryId, 'categoryId');
@@ -595,6 +673,10 @@ async function removeTaskCategory(supabase, taskId, categoryId) {
   }
 }
 
+/**
+ * Assegna un utente al task registrando `assigned_by` lato server e arricchisce la risposta con il profilo.
+ * Il trigger DB `trg_task_assignees_scope` controlla che l'utente appartenga al team (o sia il proprietario per task personali).
+ */
 async function addTaskAssignee(supabase, taskId, assignedByUserId, assigneeUserId) {
   const id = parsePositiveIntId(taskId, 'taskId');
   const assignerId = requireUuid(assignedByUserId, 'assigned_by');
@@ -635,6 +717,7 @@ async function addTaskAssignee(supabase, taskId, assignedByUserId, assigneeUserI
   };
 }
 
+/** Rimuove un assegnatario dal task; restituisce 404 se il collegamento non esiste o non è accessibile. */
 async function removeTaskAssignee(supabase, taskId, assigneeUserId) {
   const id = parsePositiveIntId(taskId, 'taskId');
   const targetUserId = requireUuid(assigneeUserId, 'userId');
